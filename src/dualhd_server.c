@@ -66,6 +66,7 @@ static volatile int g_streaming = 0;
 static volatile int g_ts_hw_on = 0;
 static volatile uint64_t g_ts_burst_until = 0;
 static volatile uint64_t g_meta_until = 0;
+static volatile uint64_t g_epg_until = 0;
 static volatile int g_rf = 0;
 static volatile uint64_t g_freq_hz = 0;
 static volatile int g_locked = 0;
@@ -81,15 +82,19 @@ static volatile uint64_t g_bytes_total = 0;
 static volatile uint64_t g_bps = 0;
 static char g_label[64] = "";
 
-/* ---- Discovered ATSC subchannels (PAT + PMT + TVCT) ---- */
+/* ---- Discovered ATSC subchannels (PAT + PMT + TVCT) & offline PSIP EPG ---- */
 #define MAX_SUBCHANNELS 16
 #define MAX_ELEM_PIDS   16
-#define MAX_SECS        18
+#define MAX_SECS        24
+#define MAX_EPG_PIDS    16
+#define MAX_EPG_EVENTS  192
+#define GPS_UNIX_EPOCH  315964800ULL
 
 typedef struct {
     int program;
     int major;
     int minor;
+    int source_id;
     char short_name[24];
     int pmt_pid;
     int pcr_pid;
@@ -101,8 +106,18 @@ typedef struct {
 
 typedef struct {
     int active;
+    int source_id;
+    uint16_t event_id;
+    uint64_t start_utc;
+    uint64_t end_utc;
+    char title[96];
+    char desc[192];
+} EpgEvent;
+
+typedef struct {
+    int active;
     uint16_t pid;
-    uint8_t buf[1024];
+    uint8_t buf[4096];
     int len;
     int expected;
 } PsiAsm;
@@ -111,6 +126,48 @@ static pthread_mutex_t g_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static Subchannel g_subs[MAX_SUBCHANNELS];
 static int g_sub_count = 0;
 static PsiAsm g_psi[MAX_SECS];
+static uint16_t g_epg_pids[MAX_EPG_PIDS];
+static int g_epg_pid_count = 0;
+static EpgEvent g_events[MAX_EPG_EVENTS];
+static int g_epg_count = 0;
+static int g_epg_huff_skip = 0;
+static int g_gps_utc_offset = 18;
+static uint64_t g_stt_utc = 0;
+static uint64_t g_stt_mono_ms = 0;
+
+/* ---- Persistent RF channel scan results (/etc/dualhd/channels.tsv) ---- */
+#define CHANNELS_PATH "/etc/dualhd/channels.tsv"
+#define MAX_SCANNED   36
+
+typedef struct {
+    int program;
+    int major;
+    int minor;
+    char short_name[24];
+    char video[12];
+    char audio[12];
+} ScannedSub;
+
+typedef struct {
+    int rf;
+    uint64_t freq_hz;
+    int rssi_dbm;
+    double snr_db;
+    int sub_count;
+    ScannedSub subs[MAX_SUBCHANNELS];
+} ScannedChannel;
+
+static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+static ScannedChannel g_scanned[MAX_SCANNED];
+static int g_scanned_count = 0;
+static volatile int g_scan_running = 0;
+static volatile int g_scan_cancel = 0;
+static volatile int g_scan_rf = 0;
+static volatile int g_scan_done = 0;
+static volatile int g_scan_total = 0;
+static volatile int g_scan_found = 0;
+static int g_scan_start_rf = 2;
+static int g_scan_end_rf = 36;
 
 /* Ring buffer for fan-out to multiple HTTP /live.ts clients */
 static pthread_mutex_t g_ring_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -135,6 +192,13 @@ static void reset_meta_locked(void) {
     memset(g_subs, 0, sizeof(g_subs));
     g_sub_count = 0;
     memset(g_psi, 0, sizeof(g_psi));
+    memset(g_epg_pids, 0, sizeof(g_epg_pids));
+    g_epg_pid_count = 0;
+    memset(g_events, 0, sizeof(g_events));
+    g_epg_count = 0;
+    g_epg_huff_skip = 0;
+    g_stt_utc = 0;
+    g_stt_mono_ms = 0;
     g_pid0911_pkts = 0;
     g_pid0911_last_ms = 0;
     g_warn_hb_count = 0;
@@ -245,12 +309,14 @@ static void parse_tvct_locked(const uint8_t *sec, int len) {
         int major = (int)((majmin >> 10) & 0x3FF);
         int minor = (int)(majmin & 0x3FF);
         int prog = (sec[i + 24] << 8) | sec[i + 25];
+        int source_id = (sec[i + 28] << 8) | sec[i + 29];
         int desc_len = ((sec[i + 30] & 0x03) << 8) | sec[i + 31];
         if (prog > 0) {
             Subchannel *s = find_or_add_sub_locked(prog);
             if (s) {
                 s->major = major;
                 s->minor = minor;
+                if (source_id > 0) s->source_id = source_id;
                 if (name[0]) {
                     snprintf(s->short_name, sizeof(s->short_name), "%s", name);
                     sanitize_json_str(s->short_name);
@@ -258,6 +324,201 @@ static void parse_tvct_locked(const uint8_t *sec, int len) {
             }
         }
         i += 32 + desc_len;
+    }
+}
+
+static uint64_t current_utc_sec_locked(uint64_t tnow) {
+    if (g_stt_utc > 0) {
+        return g_stt_utc + (tnow >= g_stt_mono_ms ? (tnow - g_stt_mono_ms) / 1000ULL : 0ULL);
+    }
+    time_t t = time(NULL);
+    return (t > 1600000000) ? (uint64_t)t : 0ULL;
+}
+
+static int is_epg_pid_locked(uint16_t pid) {
+    for (int i = 0; i < g_epg_pid_count; i++) {
+        if (g_epg_pids[i] == pid) return 1;
+    }
+    return 0;
+}
+
+static void add_epg_pid_locked(uint16_t pid) {
+    if (pid == 0 || pid == 0x1FFB || pid >= 0x1FFF) return;
+    if (is_epg_pid_locked(pid) || g_epg_pid_count >= MAX_EPG_PIDS) return;
+    g_epg_pids[g_epg_pid_count++] = pid;
+}
+
+static void decode_mss(const uint8_t *mss, int mss_len, char *out, size_t out_sz, int *huff_skip) {
+    if (!out || out_sz == 0) return;
+    out[0] = 0;
+    if (!mss || mss_len < 1) return;
+    int num_str = mss[0];
+    int p = 1;
+    for (int s = 0; s < num_str && p + 4 <= mss_len; s++) {
+        int is_eng = (mss[p] == 'e' && mss[p + 1] == 'n' && mss[p + 2] == 'g');
+        int num_seg = mss[p + 3];
+        p += 4;
+        char tmp[256];
+        size_t tp = 0;
+        for (int g = 0; g < num_seg && p + 3 <= mss_len; g++) {
+            uint8_t comp = mss[p];
+            uint8_t mode = mss[p + 1];
+            int nbytes = mss[p + 2];
+            p += 3;
+            if (p + nbytes > mss_len) { p = mss_len; break; }
+            if (comp == 0x00) {
+                if (mode == 0x3F) {
+                    for (int k = 0; k + 1 < nbytes && tp + 1 < sizeof(tmp); k += 2) {
+                        uint16_t ch = (uint16_t)((mss[p + k] << 8) | mss[p + k + 1]);
+                        tmp[tp++] = (ch >= 0x20 && ch <= 0x7E) ? (char)ch : ' ';
+                    }
+                } else {
+                    for (int k = 0; k < nbytes && tp + 1 < sizeof(tmp); k++) {
+                        uint8_t ch = mss[p + k];
+                        tmp[tp++] = (ch >= 0x20 && ch <= 0x7E) ? (char)ch : ' ';
+                    }
+                }
+            } else if (huff_skip) {
+                (*huff_skip)++;
+            }
+            p += nbytes;
+        }
+        while (tp > 0 && tmp[tp - 1] == ' ') tp--;
+        tmp[tp] = 0;
+        sanitize_json_str(tmp);
+        if (tmp[0] && (is_eng || !out[0])) {
+            snprintf(out, out_sz, "%s", tmp);
+            if (is_eng) return;
+        }
+    }
+}
+
+static void parse_stt_locked(const uint8_t *sec, int len, uint64_t tnow) {
+    if (len < 18 || sec[0] != 0xCD) return;
+    uint32_t sys_gps = ((uint32_t)sec[9] << 24) | ((uint32_t)sec[10] << 16) |
+                       ((uint32_t)sec[11] << 8) | (uint32_t)sec[12];
+    int offset = sec[13];
+    if (offset >= 0 && offset <= 60) g_gps_utc_offset = offset;
+    if (sys_gps > 1000000000U) {
+        g_stt_utc = (uint64_t)sys_gps + GPS_UNIX_EPOCH - (uint64_t)g_gps_utc_offset;
+        g_stt_mono_ms = tnow;
+    }
+}
+
+static void parse_mgt_locked(const uint8_t *sec, int len) {
+    if (len < 15 || sec[0] != 0xC7) return;
+    int sec_len = ((sec[1] & 0x0F) << 8) | sec[2];
+    int end = sec_len + 3 - 4;
+    if (end > len) end = len;
+    int tables = (sec[9] << 8) | sec[10];
+    int i = 11;
+    for (int t = 0; t < tables && i + 10 < end; t++) {
+        uint16_t ttype = (uint16_t)((sec[i] << 8) | sec[i + 1]);
+        uint16_t tpid = (uint16_t)(((sec[i + 2] & 0x1F) << 8) | sec[i + 3]);
+        int desc_len = ((sec[i + 9] & 0x0F) << 8) | sec[i + 10];
+        if ((ttype >= 0x0100 && ttype <= 0x0107) || (ttype >= 0x0200 && ttype <= 0x0201)) {
+            add_epg_pid_locked(tpid);
+        }
+        i += 11 + desc_len;
+    }
+}
+
+static EpgEvent *find_or_add_event_locked(int source_id, uint16_t event_id, uint64_t utc_now) {
+    if (source_id <= 0) return NULL;
+    for (int i = 0; i < MAX_EPG_EVENTS; i++) {
+        if (g_events[i].active && g_events[i].source_id == source_id && g_events[i].event_id == event_id) {
+            return &g_events[i];
+        }
+    }
+    int free_idx = -1, oldest_idx = 0;
+    uint64_t oldest_end = UINT64_MAX;
+    for (int i = 0; i < MAX_EPG_EVENTS; i++) {
+        if (!g_events[i].active) { free_idx = i; break; }
+        if (utc_now > 0 && g_events[i].end_utc < utc_now && g_events[i].end_utc < oldest_end) {
+            oldest_end = g_events[i].end_utc;
+            oldest_idx = i;
+        }
+    }
+    int idx = (free_idx >= 0) ? free_idx : oldest_idx;
+    if (!g_events[idx].active) g_epg_count++;
+    memset(&g_events[idx], 0, sizeof(g_events[idx]));
+    g_events[idx].active = 1;
+    g_events[idx].source_id = source_id;
+    g_events[idx].event_id = event_id;
+    return &g_events[idx];
+}
+
+static void parse_eit_locked(const uint8_t *sec, int len, uint64_t tnow) {
+    if (len < 14 || sec[0] != 0xCB) return;
+    int sec_len = ((sec[1] & 0x0F) << 8) | sec[2];
+    int end = sec_len + 3 - 4;
+    if (end > len) end = len;
+    int source_id = (sec[3] << 8) | sec[4];
+    int num_ev = sec[9];
+    uint64_t utc_now = current_utc_sec_locked(tnow);
+    int i = 10;
+    for (int e = 0; e < num_ev && i + 11 < end; e++) {
+        uint16_t event_id = (uint16_t)(((sec[i] & 0x3F) << 8) | sec[i + 1]);
+        uint32_t start_gps = ((uint32_t)sec[i + 2] << 24) | ((uint32_t)sec[i + 3] << 16) |
+                             ((uint32_t)sec[i + 4] << 8) | (uint32_t)sec[i + 5];
+        uint32_t dur_sec = ((uint32_t)(sec[i + 6] & 0x0F) << 16) |
+                           ((uint32_t)sec[i + 7] << 8) | (uint32_t)sec[i + 8];
+        int title_len = sec[i + 9];
+        if (i + 10 + title_len + 2 > end) break;
+        int desc_len = ((sec[i + 10 + title_len] & 0x0F) << 8) | sec[i + 11 + title_len];
+        uint64_t start_utc = (uint64_t)start_gps + GPS_UNIX_EPOCH - (uint64_t)g_gps_utc_offset;
+        uint64_t end_utc = start_utc + (uint64_t)dur_sec;
+        if (dur_sec > 0 && (utc_now == 0 || end_utc >= utc_now)) {
+            char title[96];
+            decode_mss(sec + i + 10, title_len, title, sizeof(title), &g_epg_huff_skip);
+            if (title[0]) {
+                EpgEvent *ev = find_or_add_event_locked(source_id, event_id, utc_now);
+                if (ev) {
+                    ev->start_utc = start_utc;
+                    ev->end_utc = end_utc;
+                    snprintf(ev->title, sizeof(ev->title), "%s", title);
+                }
+            }
+        }
+        i += 12 + title_len + desc_len;
+    }
+}
+
+static void parse_ett_locked(const uint8_t *sec, int len) {
+    if (len < 17 || sec[0] != 0xCC) return;
+    int sec_len = ((sec[1] & 0x0F) << 8) | sec[2];
+    int end = sec_len + 3 - 4;
+    if (end > len) end = len;
+    uint32_t etm_id = ((uint32_t)sec[9] << 24) | ((uint32_t)sec[10] << 16) |
+                      ((uint32_t)sec[11] << 8) | (uint32_t)sec[12];
+    if ((etm_id & 0x03) != 0x02) return;
+    int source_id = (int)((etm_id >> 16) & 0xFFFF);
+    uint16_t event_id = (uint16_t)((etm_id >> 2) & 0x3FFF);
+    char desc[192];
+    decode_mss(sec + 13, end - 13, desc, sizeof(desc), &g_epg_huff_skip);
+    if (!desc[0]) return;
+    for (int i = 0; i < MAX_EPG_EVENTS; i++) {
+        if (g_events[i].active && g_events[i].source_id == source_id && g_events[i].event_id == event_id) {
+            snprintf(g_events[i].desc, sizeof(g_events[i].desc), "%s", desc);
+            break;
+        }
+    }
+}
+
+static void find_now_next_locked(int source_id, uint64_t utc_now, const EpgEvent **out_now, const EpgEvent **out_next) {
+    *out_now = NULL;
+    *out_next = NULL;
+    if (source_id <= 0 || utc_now == 0) return;
+    uint64_t next_start = UINT64_MAX;
+    for (int i = 0; i < MAX_EPG_EVENTS; i++) {
+        const EpgEvent *ev = &g_events[i];
+        if (!ev->active || ev->source_id != source_id) continue;
+        if (ev->start_utc <= utc_now && utc_now < ev->end_utc) {
+            *out_now = ev;
+        } else if (ev->start_utc > utc_now && ev->start_utc < next_start) {
+            next_start = ev->start_utc;
+            *out_next = ev;
+        }
     }
 }
 
@@ -284,7 +545,7 @@ static int is_pmt_pid_locked(uint16_t pid) {
     return 0;
 }
 
-static void feed_psi_packet_locked(const uint8_t *pkt, uint16_t pid) {
+static void feed_psi_packet_locked(const uint8_t *pkt, uint16_t pid, uint64_t tnow) {
     int pusi = (pkt[1] & 0x40) != 0;
     int afc = (pkt[3] >> 4) & 0x03;
     if (afc == 0 || afc == 2) return;
@@ -325,9 +586,18 @@ static void feed_psi_packet_locked(const uint8_t *pkt, uint16_t pid) {
     }
 
     if (slot->expected > 0 && slot->len >= slot->expected) {
+        uint8_t tid = slot->buf[0];
         if (pid == 0x0000) parse_pat_locked(slot->buf, slot->expected);
-        else if (pid == 0x1FFB) parse_tvct_locked(slot->buf, slot->expected);
-        else parse_pmt_locked(slot->buf, slot->expected);
+        else if (pid == 0x1FFB) {
+            if (tid == 0xC8) parse_tvct_locked(slot->buf, slot->expected);
+            else if (tid == 0xC7) parse_mgt_locked(slot->buf, slot->expected);
+            else if (tid == 0xCD) parse_stt_locked(slot->buf, slot->expected, tnow);
+        } else if (is_epg_pid_locked(pid)) {
+            if (tid == 0xCB) parse_eit_locked(slot->buf, slot->expected, tnow);
+            else if (tid == 0xCC) parse_ett_locked(slot->buf, slot->expected);
+        } else {
+            parse_pmt_locked(slot->buf, slot->expected);
+        }
         slot->len = 0;
         slot->expected = 0;
     }
@@ -767,18 +1037,21 @@ static int tune_rf_locked(int rf, const char *label, int start_stream) {
     if (start_stream && locked) {
         g_streaming = 1;
         uint64_t now = now_ms();
-        g_ts_burst_until = now + 3000ULL; /* brief burst to discover .1/.2/.3 subchannels */
-        g_meta_until = now + 6000ULL;     /* skip heavy PSI parsing after subchannels load */
+        g_ts_burst_until = now + 3500ULL; /* brief burst to discover .1/.2/.3 subchannels + STT/MGT */
+        g_meta_until = now + 8000ULL;     /* skip heavy PAT/PMT parsing after subchannels load */
+        g_epg_until = now + 35000ULL;     /* gather offline ATSC PSIP EPG (EIT/ETT) lightly */
     } else if (start_stream) {
         g_streaming = 0;
         g_ts_burst_until = 0;
         g_meta_until = 0;
+        g_epg_until = 0;
         g_bps = 0;
     } else {
         set_ts_capture(0);
         g_streaming = 0;
         g_ts_burst_until = 0;
         g_meta_until = 0;
+        g_epg_until = 0;
         g_bps = 0;
     }
     fprintf(stderr, "[tune] RF %d (%llu MHz) '%s': rssi=%ddBm lock=%d snr=%.1f dB stream=%d\n",
@@ -797,6 +1070,7 @@ static void push_ts_bytes(const uint8_t *data, size_t len) {
 
     uint64_t tnow = now_ms();
     int parse_psi = (g_sub_count == 0 || tnow < g_meta_until);
+    int parse_epg = (tnow < g_epg_until);
     size_t pos = 0;
     size_t tail = 0;
 
@@ -822,7 +1096,9 @@ static void push_ts_bytes(const uint8_t *data, size_t len) {
             if (pid == 0x0911) {
                 inspect_warn_packet_locked(pkt, tnow);
             } else if (parse_psi && (pid == 0x0000 || pid == 0x1FFB || is_pmt_pid_locked(pid))) {
-                feed_psi_packet_locked(pkt, pid);
+                feed_psi_packet_locked(pkt, pid, tnow);
+            } else if (parse_epg && (pid == 0x1FFB || is_epg_pid_locked(pid))) {
+                feed_psi_packet_locked(pkt, pid, tnow);
             }
             end += 188;
         }
@@ -1024,6 +1300,20 @@ static int get_query_param(const char *query, const char *key, char *out, size_t
     return 0;
 }
 
+static int send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
 static void send_http(int fd, const char *status, const char *ctype, const char *body, size_t body_len) {
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -1034,8 +1324,226 @@ static void send_http(int fd, const char *status, const char *ctype, const char 
         "Cache-Control: no-cache\r\n"
         "Connection: close\r\n\r\n",
         status, ctype, body_len);
-    send(fd, hdr, (size_t)hlen, 0);
-    if (body && body_len > 0) send(fd, body, body_len, 0);
+    if (send_all(fd, hdr, (size_t)hlen) == 0 && body && body_len > 0) {
+        send_all(fd, body, body_len);
+    }
+}
+
+static void sanitize_tsv_field(char *s) {
+    for (char *p = s; *p; p++) {
+        if (*p == '\t' || *p == '\r' || *p == '\n') *p = ' ';
+    }
+    sanitize_json_str(s);
+}
+
+static void save_scanned_channels_locked(void) {
+    mkdir("/etc/dualhd", 0755);
+    FILE *fp = fopen(CHANNELS_PATH, "w");
+    if (!fp) return;
+    for (int i = 0; i < g_scanned_count; i++) {
+        ScannedChannel *ch = &g_scanned[i];
+        int snr10 = (int)(ch->snr_db * 10.0 + 0.5);
+        fprintf(fp, "C\t%d\t%llu\t%d\t%d\t%d\n",
+            ch->rf, (unsigned long long)ch->freq_hz, ch->rssi_dbm, snr10, ch->sub_count);
+        for (int k = 0; k < ch->sub_count; k++) {
+            ScannedSub *s = &ch->subs[k];
+            char nm[24], vd[12], au[12];
+            snprintf(nm, sizeof(nm), "%s", s->short_name);
+            snprintf(vd, sizeof(vd), "%s", s->video);
+            snprintf(au, sizeof(au), "%s", s->audio);
+            sanitize_tsv_field(nm);
+            sanitize_tsv_field(vd);
+            sanitize_tsv_field(au);
+            fprintf(fp, "S\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
+                ch->rf, s->program, s->major, s->minor,
+                nm[0] ? nm : "-", vd[0] ? vd : "-", au[0] ? au : "-");
+        }
+    }
+    fclose(fp);
+}
+
+static void load_scanned_channels(void) {
+    FILE *fp = fopen(CHANNELS_PATH, "r");
+    if (!fp) return;
+    pthread_mutex_lock(&g_scan_lock);
+    memset(g_scanned, 0, sizeof(g_scanned));
+    g_scanned_count = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = 0;
+        if (line[0] == 'C' && line[1] == '\t') {
+            if (g_scanned_count >= MAX_SCANNED) continue;
+            int rf = 0, rssi = -120, snr10 = 0, sc = 0;
+            unsigned long long hz = 0;
+            if (sscanf(line + 2, "%d\t%llu\t%d\t%d\t%d", &rf, &hz, &rssi, &snr10, &sc) >= 4 && rf >= 2 && rf <= 36) {
+                ScannedChannel *ch = &g_scanned[g_scanned_count++];
+                memset(ch, 0, sizeof(*ch));
+                ch->rf = rf;
+                ch->freq_hz = (uint64_t)hz;
+                ch->rssi_dbm = rssi;
+                ch->snr_db = (double)snr10 / 10.0;
+            }
+        } else if (line[0] == 'S' && line[1] == '\t') {
+            char *cols[8] = {0};
+            int nc = 0;
+            char *p = line;
+            while (p && nc < 8) {
+                cols[nc++] = p;
+                char *tab = strchr(p, '\t');
+                if (tab) { *tab = 0; p = tab + 1; } else break;
+            }
+            if (nc >= 8) {
+                int rf = atoi(cols[1]);
+                for (int i = 0; i < g_scanned_count; i++) {
+                    if (g_scanned[i].rf == rf && g_scanned[i].sub_count < MAX_SUBCHANNELS) {
+                        ScannedSub *s = &g_scanned[i].subs[g_scanned[i].sub_count++];
+                        s->program = atoi(cols[2]);
+                        s->major = atoi(cols[3]);
+                        s->minor = atoi(cols[4]);
+                        if (strcmp(cols[5], "-") != 0) snprintf(s->short_name, sizeof(s->short_name), "%s", cols[5]);
+                        if (strcmp(cols[6], "-") != 0) snprintf(s->video, sizeof(s->video), "%s", cols[6]);
+                        if (strcmp(cols[7], "-") != 0) snprintf(s->audio, sizeof(s->audio), "%s", cols[7]);
+                        sanitize_json_str(s->short_name);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_scan_lock);
+    fclose(fp);
+    fprintf(stderr, "[scan] Loaded %d saved RF channels from %s\n", g_scanned_count, CHANNELS_PATH);
+}
+
+static void upsert_scanned_channel_locked(const ScannedChannel *rec) {
+    for (int i = 0; i < g_scanned_count; i++) {
+        if (g_scanned[i].rf == rec->rf) {
+            g_scanned[i] = *rec;
+            return;
+        }
+    }
+    if (g_scanned_count < MAX_SCANNED) {
+        g_scanned[g_scanned_count++] = *rec;
+    }
+}
+
+static int build_channels_json(char *buf, size_t sz) {
+    pthread_mutex_lock(&g_scan_lock);
+    size_t off = (size_t)snprintf(buf, sz,
+        "{\"scanning\":%s,\"scan_rf\":%d,\"scan_done\":%d,\"scan_total\":%d,"
+        "\"scan_found\":%d,\"count\":%d,\"channels\":[",
+        g_scan_running ? "true" : "false",
+        g_scan_rf, g_scan_done, g_scan_total, g_scan_found, g_scanned_count);
+    for (int i = 0; i < g_scanned_count && off + 256 < sz; i++) {
+        ScannedChannel *ch = &g_scanned[i];
+        off += (size_t)snprintf(buf + off, sz - off,
+            "%s{\"rf\":%d,\"freq_hz\":%llu,\"rssi_dbm\":%d,\"snr_db\":%.1f,\"subchannels\":[",
+            i > 0 ? "," : "", ch->rf, (unsigned long long)ch->freq_hz, ch->rssi_dbm, ch->snr_db);
+        for (int k = 0; k < ch->sub_count && off + 160 < sz; k++) {
+            ScannedSub *s = &ch->subs[k];
+            off += (size_t)snprintf(buf + off, sz - off,
+                "%s{\"program\":%d,\"major\":%d,\"minor\":%d,\"name\":\"%s\",\"video\":\"%s\",\"audio\":\"%s\"}",
+                k > 0 ? "," : "", s->program, s->major, s->minor, s->short_name, s->video, s->audio);
+        }
+        off += (size_t)snprintf(buf + off, sz - off, "]}");
+    }
+    pthread_mutex_unlock(&g_scan_lock);
+    if (off + 4 < sz) off += (size_t)snprintf(buf + off, sz - off, "]}\n");
+    return (int)off;
+}
+
+static void *scan_thread(void *arg) {
+    (void)arg;
+    int start_rf = g_scan_start_rf;
+    int end_rf = g_scan_end_rf;
+    if (start_rf < 2) start_rf = 2;
+    if (end_rf > 36) end_rf = 36;
+    if (end_rf < start_rf) end_rf = start_rf;
+
+    /* Pause any active streaming cleanly so URBs don't race the tuner */
+    g_streaming = 0;
+    g_ts_burst_until = 0;
+    for (int w = 0; w < 20 && g_ts_hw_on && g_running; w++) sleep_ms(100);
+
+    pthread_mutex_lock(&g_scan_lock);
+    if (start_rf == 2 && end_rf == 36) {
+        memset(g_scanned, 0, sizeof(g_scanned));
+        g_scanned_count = 0;
+    }
+    pthread_mutex_unlock(&g_scan_lock);
+
+    g_scan_done = 0;
+    g_scan_found = 0;
+    g_scan_total = (end_rf - start_rf + 1);
+    fprintf(stderr, "[scan] Starting RF scan %d..%d\n", start_rf, end_rf);
+
+    for (int rf = start_rf; rf <= end_rf && g_running && !g_scan_cancel; rf++) {
+        g_scan_rf = rf;
+        pthread_mutex_lock(&g_usb_lock);
+        int rc = tune_rf_locked(rf, "", 0);
+        pthread_mutex_unlock(&g_usb_lock);
+
+        if (rc == 0 && g_locked && !g_scan_cancel && g_running) {
+            /* Brief safe 4 KB single-page capture burst to gather PAT/PMT/TVCT subchannels */
+            uint64_t tnow = now_ms();
+            g_ts_burst_until = tnow + 2600ULL;
+            g_meta_until = tnow + 2600ULL;
+            g_streaming = 1;
+            for (int w = 0; w < 18 && g_running && !g_scan_cancel; w++) sleep_ms(150);
+            g_streaming = 0;
+            g_ts_burst_until = 0;
+            for (int w = 0; w < 15 && g_ts_hw_on && g_running; w++) sleep_ms(100);
+
+            ScannedChannel rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.rf = rf;
+            rec.freq_hz = g_freq_hz;
+            rec.rssi_dbm = g_rssi_dbm;
+            rec.snr_db = g_snr_db;
+            pthread_mutex_lock(&g_meta_lock);
+            rec.sub_count = g_sub_count;
+            if (rec.sub_count > MAX_SUBCHANNELS) rec.sub_count = MAX_SUBCHANNELS;
+            for (int i = 0; i < rec.sub_count; i++) {
+                rec.subs[i].program = g_subs[i].program;
+                rec.subs[i].major = g_subs[i].major;
+                rec.subs[i].minor = g_subs[i].minor;
+                snprintf(rec.subs[i].short_name, sizeof(rec.subs[i].short_name), "%s", g_subs[i].short_name);
+                snprintf(rec.subs[i].video, sizeof(rec.subs[i].video), "%s", g_subs[i].video);
+                snprintf(rec.subs[i].audio, sizeof(rec.subs[i].audio), "%s", g_subs[i].audio);
+            }
+            pthread_mutex_unlock(&g_meta_lock);
+
+            pthread_mutex_lock(&g_scan_lock);
+            upsert_scanned_channel_locked(&rec);
+            g_scan_found = g_scanned_count;
+            save_scanned_channels_locked();
+            pthread_mutex_unlock(&g_scan_lock);
+            fprintf(stderr, "[scan] FOUND RF %d: snr=%.1f dB rssi=%d dBm subs=%d\n",
+                rf, rec.snr_db, rec.rssi_dbm, rec.sub_count);
+        } else if (rc == -2 || rc == -3) {
+            fprintf(stderr, "[scan] Aborting scan (rc=%d)\n", rc);
+            break;
+        }
+        g_scan_done++;
+    }
+
+    pthread_mutex_lock(&g_usb_lock);
+    if (g_dev) { set_ts_capture(0); set_led(0); }
+    g_streaming = 0;
+    g_bps = 0;
+    pthread_mutex_unlock(&g_usb_lock);
+
+    pthread_mutex_lock(&g_scan_lock);
+    save_scanned_channels_locked();
+    pthread_mutex_unlock(&g_scan_lock);
+
+    fprintf(stderr, "[scan] Done: %d/%d scanned, %d channels saved\n",
+        g_scan_done, g_scan_total, g_scanned_count);
+    g_scan_rf = 0;
+    g_scan_running = 0;
+    g_scan_cancel = 0;
+    return NULL;
 }
 
 static void build_status_json(char *buf, size_t sz) {
@@ -1043,12 +1551,15 @@ static void build_status_json(char *buf, size_t sz) {
     int usb_ok = g_usb_connected || (g_dev != NULL);
     pthread_mutex_unlock(&g_usb_lock);
 
+    uint64_t tnow = now_ms();
     pthread_mutex_lock(&g_meta_lock);
+    uint64_t utc_now = current_utc_sec_locked(tnow);
     size_t off = (size_t)snprintf(buf, sz,
         "{\"usb_connected\":%s,\"fw_loaded\":%s,\"fw_size\":%zu,\"fw_version\":\"%s\","
         "\"streaming\":%s,\"capturing\":%s,\"locked\":%s,\"rf\":%d,\"freq_hz\":%llu,"
         "\"rssi_dbm\":%d,\"snr_db\":%.1f,\"bps\":%llu,\"clients\":%d,\"label\":\"%s\","
-        "\"urb_err\":%llu,\"urb_ovf\":%llu,"
+        "\"urb_err\":%llu,\"urb_ovf\":%llu,\"utc_now\":%llu,\"epg_events\":%d,\"epg_huff_skip\":%d,"
+        "\"scan_running\":%s,\"scan_rf\":%d,\"scan_done\":%d,\"scan_total\":%d,\"saved_channels\":%d,"
         "\"pid0911_pkts\":%llu,\"warn_last_seen_ms\":%llu,"
         "\"warn_hb_count\":%llu,\"warn_hb_last_ms\":%llu,"
         "\"warn_cmac_count\":%llu,\"warn_recent\":\"%s\",\"subchannels\":[",
@@ -1068,27 +1579,126 @@ static void build_status_json(char *buf, size_t sz) {
         g_label,
         (unsigned long long)g_urb_errors,
         (unsigned long long)g_urb_overflows,
+        (unsigned long long)utc_now,
+        g_epg_count,
+        g_epg_huff_skip,
+        g_scan_running ? "true" : "false",
+        g_scan_rf,
+        g_scan_done,
+        g_scan_total,
+        g_scanned_count,
         (unsigned long long)g_pid0911_pkts,
         (unsigned long long)g_pid0911_last_ms,
         (unsigned long long)g_warn_hb_count,
         (unsigned long long)g_warn_hb_last_ms,
         (unsigned long long)g_warn_cmac_count,
         g_warn_recent);
-    for (int i = 0; i < g_sub_count && off + 180 < sz; i++) {
+    for (int i = 0; i < g_sub_count && off + 512 < sz; i++) {
         Subchannel *s = &g_subs[i];
+        const EpgEvent *ev_now = NULL, *ev_next = NULL;
+        find_now_next_locked(s->source_id, utc_now, &ev_now, &ev_next);
         off += (size_t)snprintf(buf + off, sz - off,
-            "%s{\"program\":%d,\"major\":%d,\"minor\":%d,\"name\":\"%s\","
+            "%s{\"program\":%d,\"major\":%d,\"minor\":%d,\"source_id\":%d,\"name\":\"%s\","
             "\"pmt_pid\":%d,\"pcr_pid\":%d,\"video\":\"%s\",\"audio\":\"%s\",\"pids\":[",
             i > 0 ? "," : "",
-            s->program, s->major, s->minor, s->short_name,
+            s->program, s->major, s->minor, s->source_id, s->short_name,
             s->pmt_pid, s->pcr_pid, s->video, s->audio);
         for (int k = 0; k < s->elem_count && off + 16 < sz; k++) {
             off += (size_t)snprintf(buf + off, sz - off, "%s%d", k > 0 ? "," : "", s->elem_pids[k]);
         }
-        off += (size_t)snprintf(buf + off, sz - off, "]}");
+        off += (size_t)snprintf(buf + off, sz - off, "]");
+        if (ev_now && off + 360 < sz) {
+            off += (size_t)snprintf(buf + off, sz - off,
+                ",\"now\":{\"title\":\"%s\",\"desc\":\"%s\",\"start\":%llu,\"end\":%llu}",
+                ev_now->title, ev_now->desc,
+                (unsigned long long)ev_now->start_utc, (unsigned long long)ev_now->end_utc);
+        }
+        if (ev_next && off + 360 < sz) {
+            off += (size_t)snprintf(buf + off, sz - off,
+                ",\"next\":{\"title\":\"%s\",\"desc\":\"%s\",\"start\":%llu,\"end\":%llu}",
+                ev_next->title, ev_next->desc,
+                (unsigned long long)ev_next->start_utc, (unsigned long long)ev_next->end_utc);
+        }
+        off += (size_t)snprintf(buf + off, sz - off, "}");
     }
     pthread_mutex_unlock(&g_meta_lock);
     if (off + 4 < sz) snprintf(buf + off, sz - off, "]}\n");
+}
+
+static size_t xml_escape(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 7 < dst_sz; i++) {
+        char c = src[i];
+        if (c == '&') { memcpy(dst + j, "&amp;", 5); j += 5; }
+        else if (c == '<') { memcpy(dst + j, "&lt;", 4); j += 4; }
+        else if (c == '>') { memcpy(dst + j, "&gt;", 4); j += 4; }
+        else if (c == '"') { memcpy(dst + j, "&quot;", 6); j += 6; }
+        else if (c == '\'') { memcpy(dst + j, "&apos;", 6); j += 6; }
+        else if ((unsigned char)c >= 0x20 && (unsigned char)c <= 0x7E) dst[j++] = c;
+    }
+    dst[j] = 0;
+    return j;
+}
+
+static void format_xmltv_time(uint64_t utc_sec, char *out, size_t sz) {
+    time_t t = (time_t)utc_sec;
+    struct tm tm_buf;
+    gmtime_r(&t, &tm_buf);
+    snprintf(out, sz, "%04d%02d%02d%02d%02d%02d +0000",
+        tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+        tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+}
+
+static char *build_epg_xml(size_t *out_len) {
+    size_t cap = 65536;
+    char *xml = malloc(cap);
+    if (!xml) { *out_len = 0; return NULL; }
+    size_t off = (size_t)snprintf(xml, cap,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<tv generator-info-name=\"dualhd-server\">\n");
+
+    pthread_mutex_lock(&g_meta_lock);
+    for (int i = 0; i < g_sub_count && off + 256 < cap; i++) {
+        Subchannel *s = &g_subs[i];
+        char cid[32], cname[64], esc[128];
+        if (s->major > 0) snprintf(cid, sizeof(cid), "%d.%d", s->major, s->minor);
+        else snprintf(cid, sizeof(cid), "p%d", s->program);
+        if (s->major > 0) snprintf(cname, sizeof(cname), "%d.%d %s", s->major, s->minor, s->short_name[0] ? s->short_name : "ATSC");
+        else snprintf(cname, sizeof(cname), "Program %d", s->program);
+        xml_escape(cname, esc, sizeof(esc));
+        off += (size_t)snprintf(xml + off, cap - off,
+            "  <channel id=\"%s\"><display-name>%s</display-name></channel>\n", cid, esc);
+    }
+    for (int i = 0; i < MAX_EPG_EVENTS && off + 768 < cap; i++) {
+        EpgEvent *ev = &g_events[i];
+        if (!ev->active || !ev->title[0]) continue;
+        char cid[32] = "";
+        for (int k = 0; k < g_sub_count; k++) {
+            if (g_subs[k].source_id == ev->source_id) {
+                if (g_subs[k].major > 0) snprintf(cid, sizeof(cid), "%d.%d", g_subs[k].major, g_subs[k].minor);
+                else snprintf(cid, sizeof(cid), "p%d", g_subs[k].program);
+                break;
+            }
+        }
+        if (!cid[0]) continue;
+        char ts1[24], ts2[24], etitle[256], edesc[512];
+        format_xmltv_time(ev->start_utc, ts1, sizeof(ts1));
+        format_xmltv_time(ev->end_utc, ts2, sizeof(ts2));
+        xml_escape(ev->title, etitle, sizeof(etitle));
+        xml_escape(ev->desc, edesc, sizeof(edesc));
+        off += (size_t)snprintf(xml + off, cap - off,
+            "  <programme start=\"%s\" stop=\"%s\" channel=\"%s\">\n"
+            "    <title>%s</title>\n", ts1, ts2, cid, etitle);
+        if (edesc[0]) {
+            off += (size_t)snprintf(xml + off, cap - off, "    <desc>%s</desc>\n", edesc);
+        }
+        off += (size_t)snprintf(xml + off, cap - off, "  </programme>\n");
+    }
+    pthread_mutex_unlock(&g_meta_lock);
+
+    if (off + 8 < cap) off += (size_t)snprintf(xml + off, cap - off, "</tv>\n");
+    *out_len = off;
+    return xml;
 }
 
 static const char *WEB_UI_HTML =
@@ -1114,8 +1724,17 @@ static const char *WEB_UI_HTML =
 "<button class='alt' onclick='fetch(\"/stop\").then(poll)'>Stop</button></div>"
 "<div style='height:10px'></div><div class='row'>"
 "<a class='btn' href='/live.ts'>Full Mux /live.ts</a>"
-"<a class='btn alt' href='/playlist.m3u'>Playlist (.m3u)</a></div>"
-"<div id='subs' class='grid' style='margin-top:10px'></div></div>"
+"<a class='btn alt' href='/playlist.m3u'>Playlist (.m3u)</a>"
+"<a class='btn alt' href='/playlist.m3u?all=1'>All Saved (.m3u)</a>"
+"<a class='btn alt' href='/epg.xml'>EPG (.xml)</a></div>"
+"<div id='subs' style='display:grid;gap:8px;margin-top:10px'></div></div>"
+"<div class='card'><h2>Channel Scan (Saved Offline)</h2>"
+"<div class='row'>"
+"<button onclick='startScan(2,36)'>Scan RF 2–36</button>"
+"<button class='alt' onclick='startScan(14,36)'>Scan UHF 14–36</button>"
+"<button class='alt' onclick='stopScan()'>Stop Scan</button></div>"
+"<div class='muted' id='scanst' style='margin:8px 0'>No scan running</div>"
+"<div id='saved' style='display:grid;gap:8px'></div></div>"
 "<div class='card'><h2>Knoxville Quick Presets</h2><div class='grid'>"
 "<button class='alt' onclick='tune(29,\"WKOP\")'>15 WKOP</button>"
 "<button class='alt' onclick='tune(24,\"WETP\")'>2 WETP</button>"
@@ -1133,34 +1752,57 @@ static const char *WEB_UI_HTML =
 "</div><script>"
 "document.getElementById('sdr').textContent=location.hostname+':1234';"
 "function tune(rf,lbl){if(!rf)return;fetch('/tune?rf='+encodeURIComponent(rf)+(lbl?'&label='+encodeURIComponent(lbl):'')).then(poll)}"
+"function startScan(a,b){fetch('/scan?start='+a+'&end='+b).then(()=>{poll();pollCh();})}"
+"function stopScan(){fetch('/scan/stop').then(()=>{poll();pollCh();})}"
 "function uploadFw(){const f=document.getElementById('fw').files[0];if(!f)return;"
 "fetch('/upload-fw',{method:'POST',body:f}).then(r=>r.json()).then(j=>{document.getElementById('fwmsg').textContent=JSON.stringify(j);poll()})}"
+"function pollCh(){fetch('/channels').then(r=>r.json()).then(c=>{"
+"document.getElementById('scanst').textContent=c.scanning?"
+"('Scanning RF '+c.scan_rf+' ('+c.scan_done+'/'+c.scan_total+') · '+c.count+' found…'):"
+"(c.count+' saved RF channel'+(c.count===1?'':'s')+' (persisted offline)');"
+"const box=document.getElementById('saved');box.innerHTML='';"
+"(c.channels||[]).forEach(ch=>{const w=document.createElement('div');"
+"w.style.cssText='border:1px solid #1d2633;border-radius:8px;padding:8px;background:#090c11';"
+"const h=document.createElement('div');h.className='row';h.style.marginBottom='6px';"
+"const tb=document.createElement('button');tb.className='alt';tb.textContent='RF '+ch.rf;"
+"tb.onclick=()=>tune(ch.rf,'RF '+ch.rf);h.appendChild(tb);"
+"const m=document.createElement('div');m.className='muted';"
+"m.textContent=Math.round(ch.freq_hz/1e6)+' MHz · SNR '+ch.snr_db+' dB · '+ch.rssi_dbm+' dBm';h.appendChild(m);w.appendChild(h);"
+"const g=document.createElement('div');g.className='row';"
+"(ch.subchannels||[]).forEach(s=>{const a=document.createElement('a');a.className='btn alt';"
+"a.href='/live.ts?rf='+ch.rf+'&program='+s.program;"
+"a.textContent=(s.major>0?(s.major+'.'+s.minor+' '):'')+(s.name||('P'+s.program));g.appendChild(a);});"
+"if(!(ch.subchannels||[]).length){const a=document.createElement('a');a.className='btn alt';"
+"a.href='/live.ts?rf='+ch.rf;a.textContent='Play RF '+ch.rf;g.appendChild(a);}"
+"w.appendChild(g);box.appendChild(w);});"
+"}).catch(()=>{})}"
 "function poll(){fetch('/status').then(r=>r.json()).then(s=>{"
 "document.getElementById('st').textContent="
 "(s.usb_connected?'USB OK':'No USB')+' · '+(s.fw_loaded?'FW '+s.fw_size+'B':'FW MISSING')+' · '+"
-"(s.streaming?('RF '+s.rf+' ('+s.label+') · '+(s.locked?'LOCK':'NO LOCK')+' · SNR '+s.snr_db+' dB · '+s.rssi_dbm+' dBm · PID911:'+s.pid0911_pkts+' · '+(s.bps/1e6).toFixed(2)+' Mbps'+((s.urb_ovf||s.urb_err)?(' · OVF:'+s.urb_ovf+' ERR:'+s.urb_err):'')):'Idle');"
+"(s.scan_running?('SCANNING RF '+s.scan_rf+' ('+s.scan_done+'/'+s.scan_total+')'):"
+"(s.streaming?('RF '+s.rf+' ('+s.label+') · '+(s.locked?'LOCK':'NO LOCK')+' · SNR '+s.snr_db+' dB · '+s.rssi_dbm+' dBm · PID911:'+s.pid0911_pkts+' · EPG:'+s.epg_events+' · '+(s.bps/1e6).toFixed(2)+' Mbps'+((s.urb_ovf||s.urb_err)?(' · OVF:'+s.urb_ovf+' ERR:'+s.urb_err):'')):'Idle'));"
 "const box=document.getElementById('subs');box.innerHTML='';"
-"(s.subchannels||[]).forEach(c=>{const a=document.createElement('a');a.className='btn alt';a.href='/live.ts?program='+c.program;"
-"a.textContent=(c.major>0?(c.major+'.'+c.minor+' '):'')+(c.name||('P'+c.program));box.appendChild(a);});"
+"(s.subchannels||[]).forEach(c=>{const d=document.createElement('div');d.className='row';"
+"const a=document.createElement('a');a.className='btn alt';a.href='/live.ts?program='+c.program;"
+"a.textContent=(c.major>0?(c.major+'.'+c.minor+' '):'')+(c.name||('P'+c.program));d.appendChild(a);"
+"const inf=document.createElement('div');inf.className='muted';inf.style.flex='1';"
+"const parts=[];if(c.now&&c.now.title)parts.push('Now: '+c.now.title+(c.now.desc?' — '+c.now.desc:''));"
+"if(c.next&&c.next.title)parts.push('Next: '+c.next.title);"
+"inf.textContent=parts.join(' · ')||(c.video||c.audio?((c.video||'')+' '+(c.audio||'')).trim():'');d.appendChild(inf);box.appendChild(d);});"
 "}).catch(()=>{})}"
-"poll();setInterval(poll,2000);"
+"poll();pollCh();setInterval(()=>{poll();pollCh();},2500);"
 "</script></body></html>";
 
-static int send_all(int fd, const void *buf, size_t len) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return -1;
+static void handle_live_ts(int fd, int req_rf, int target_program) {
+    if (req_rf >= 2 && req_rf <= 36 && req_rf != g_rf && !g_scan_running) {
+        pthread_mutex_lock(&g_usb_lock);
+        int rc = tune_rf_locked(req_rf, "", 1);
+        pthread_mutex_unlock(&g_usb_lock);
+        if (rc < 0) {
+            send_http(fd, "500 Internal Server Error", "text/plain", "Auto-tune failed\n", 17);
+            return;
         }
-        sent += (size_t)n;
     }
-    return 0;
-}
-
-static void handle_live_ts(int fd, int target_program) {
     pthread_mutex_lock(&g_ring_lock);
     if (g_client_count >= MAX_CLIENTS) {
         pthread_mutex_unlock(&g_ring_lock);
@@ -1266,47 +1908,107 @@ static void *client_thread(void *arg) {
     if (strcmp(path, "/") == 0) {
         send_http(fd, "200 OK", "text/html; charset=utf-8", WEB_UI_HTML, strlen(WEB_UI_HTML));
     } else if (strcmp(path, "/status") == 0) {
-        char json[4096];
+        char json[8192];
         build_status_json(json, sizeof(json));
         send_http(fd, "200 OK", "application/json", json, strlen(json));
     } else if (strcmp(path, "/tune") == 0) {
-        char rf_str[16] = "", lbl[48] = "", ns_str[8] = "";
-        get_query_param(query, "rf", rf_str, sizeof(rf_str));
-        get_query_param(query, "label", lbl, sizeof(lbl));
-        get_query_param(query, "nostream", ns_str, sizeof(ns_str));
-        int start_stream = (atoi(ns_str) == 1) ? 0 : 1;
-        int rf = atoi(rf_str);
-        if (rf < 2 || rf > 36) {
-            const char *err = "{\"ok\":false,\"error\":\"rf must be 2..36\"}\n";
-            send_http(fd, "400 Bad Request", "application/json", err, strlen(err));
+        if (g_scan_running) {
+            const char *err = "{\"ok\":false,\"error\":\"Channel scan in progress — stop scan first\"}\n";
+            send_http(fd, "409 Conflict", "application/json", err, strlen(err));
         } else {
-            pthread_mutex_lock(&g_usb_lock);
-            int rc = tune_rf_locked(rf, lbl, start_stream);
-            pthread_mutex_unlock(&g_usb_lock);
-            if (rc == 0) {
-                char json[4096];
-                build_status_json(json, sizeof(json));
-                send_http(fd, "200 OK", "application/json", json, strlen(json));
+            char rf_str[16] = "", lbl[48] = "", ns_str[8] = "";
+            get_query_param(query, "rf", rf_str, sizeof(rf_str));
+            get_query_param(query, "label", lbl, sizeof(lbl));
+            get_query_param(query, "nostream", ns_str, sizeof(ns_str));
+            int start_stream = (atoi(ns_str) == 1) ? 0 : 1;
+            int rf = atoi(rf_str);
+            if (rf < 2 || rf > 36) {
+                const char *err = "{\"ok\":false,\"error\":\"rf must be 2..36\"}\n";
+                send_http(fd, "400 Bad Request", "application/json", err, strlen(err));
             } else {
-                char err[160];
-                snprintf(err, sizeof(err), "{\"ok\":false,\"code\":%d,\"error\":\"%s\"}\n",
-                    rc,
-                    rc == -2 ? "USB WinTV-dualHD not found" :
-                    rc == -3 ? "Firmware missing or failed to flash" : "Tune failed");
-                send_http(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+                pthread_mutex_lock(&g_usb_lock);
+                int rc = tune_rf_locked(rf, lbl, start_stream);
+                pthread_mutex_unlock(&g_usb_lock);
+                if (rc == 0) {
+                    char json[8192];
+                    build_status_json(json, sizeof(json));
+                    send_http(fd, "200 OK", "application/json", json, strlen(json));
+                } else {
+                    char err[160];
+                    snprintf(err, sizeof(err), "{\"ok\":false,\"code\":%d,\"error\":\"%s\"}\n",
+                        rc,
+                        rc == -2 ? "USB WinTV-dualHD not found" :
+                        rc == -3 ? "Firmware missing or failed to flash" : "Tune failed");
+                    send_http(fd, "500 Internal Server Error", "application/json", err, strlen(err));
+                }
             }
         }
+    } else if (strcmp(path, "/scan") == 0) {
+        char s_str[8] = "", e_str[8] = "";
+        get_query_param(query, "start", s_str, sizeof(s_str));
+        get_query_param(query, "end", e_str, sizeof(e_str));
+        if (!g_scan_running) {
+            g_scan_start_rf = s_str[0] ? atoi(s_str) : 2;
+            g_scan_end_rf = e_str[0] ? atoi(e_str) : 36;
+            g_scan_cancel = 0;
+            g_scan_running = 1;
+            pthread_t sth;
+            pthread_attr_t sattr;
+            pthread_attr_init(&sattr);
+            pthread_attr_setdetachstate(&sattr, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&sattr, 128 * 1024);
+            if (pthread_create(&sth, &sattr, scan_thread, NULL) != 0) {
+                g_scan_running = 0;
+            }
+            pthread_attr_destroy(&sattr);
+        }
+        char *cbuf = malloc(16384);
+        if (cbuf) {
+            int cl = build_channels_json(cbuf, 16384);
+            send_http(fd, "200 OK", "application/json", cbuf, (size_t)cl);
+            free(cbuf);
+        }
+    } else if (strcmp(path, "/scan/stop") == 0) {
+        if (g_scan_running) g_scan_cancel = 1;
+        char *cbuf = malloc(16384);
+        if (cbuf) {
+            int cl = build_channels_json(cbuf, 16384);
+            send_http(fd, "200 OK", "application/json", cbuf, (size_t)cl);
+            free(cbuf);
+        }
+    } else if (strcmp(path, "/channels") == 0) {
+        char *cbuf = malloc(16384);
+        if (cbuf) {
+            int cl = build_channels_json(cbuf, 16384);
+            send_http(fd, "200 OK", "application/json", cbuf, (size_t)cl);
+            free(cbuf);
+        } else {
+            send_http(fd, "500 Internal Server Error", "text/plain", "Out of memory\n", 14);
+        }
     } else if (strcmp(path, "/stop") == 0) {
+        g_scan_cancel = 1;
         pthread_mutex_lock(&g_usb_lock);
         g_streaming = 0;
         if (g_dev) { set_ts_capture(0); set_led(0); }
         g_bps = 0;
         pthread_mutex_unlock(&g_usb_lock);
-        char json[4096];
+        char json[8192];
         build_status_json(json, sizeof(json));
         send_http(fd, "200 OK", "application/json", json, strlen(json));
+    } else if (strcmp(path, "/epg.xml") == 0) {
+        if (g_epg_count == 0 && g_streaming) g_epg_until = now_ms() + 25000ULL;
+        size_t xlen = 0;
+        char *xml = build_epg_xml(&xlen);
+        if (xml) {
+            send_http(fd, "200 OK", "application/xml; charset=utf-8", xml, xlen);
+            free(xml);
+        } else {
+            send_http(fd, "500 Internal Server Error", "text/plain", "Out of memory\n", 14);
+        }
     } else if (strcmp(path, "/playlist.m3u") == 0) {
-        char host[128] = "192.168.8.1:8088";
+        char host[128] = "192.168.8.1:8088", all_str[8] = "";
+        get_query_param(query, "all", all_str, sizeof(all_str));
+        int want_all = (atoi(all_str) == 1);
         char *hp = strcasestr(req, "\r\nHost:");
         if (hp) {
             hp += 7;
@@ -1315,34 +2017,67 @@ static void *client_thread(void *arg) {
             while (*hp && *hp != '\r' && *hp != '\n' && i + 1 < sizeof(host)) host[i++] = *hp++;
             host[i] = 0;
         }
-        char m3u[2048];
-        size_t moff = (size_t)snprintf(m3u, sizeof(m3u), "#EXTM3U\n");
-        pthread_mutex_lock(&g_meta_lock);
-        if (g_sub_count > 0) {
-            for (int i = 0; i < g_sub_count && moff + 128 < sizeof(m3u); i++) {
-                Subchannel *s = &g_subs[i];
-                if (s->major > 0) {
-                    moff += (size_t)snprintf(m3u + moff, sizeof(m3u) - moff,
-                        "#EXTINF:-1,%d.%d %s\nhttp://%s/live.ts?program=%d\n",
-                        s->major, s->minor, s->short_name[0] ? s->short_name : "ATSC", host, s->program);
-                } else {
-                    moff += (size_t)snprintf(m3u + moff, sizeof(m3u) - moff,
-                        "#EXTINF:-1,Program %d\nhttp://%s/live.ts?program=%d\n",
-                        s->program, host, s->program);
-                }
-            }
+        char *m3u = malloc(16384);
+        if (!m3u) {
+            send_http(fd, "500 Internal Server Error", "text/plain", "Out of memory\n", 14);
         } else {
-            snprintf(m3u + moff, sizeof(m3u) - moff,
-                "#EXTINF:-1,DualHD Live (%s)\nhttp://%s/live.ts\n",
-                g_label[0] ? g_label : "ATSC", host);
+            size_t moff = (size_t)snprintf(m3u, 16384, "#EXTM3U url-tvg=\"http://%s/epg.xml\"\n", host);
+            if (want_all && g_scanned_count > 0) {
+                pthread_mutex_lock(&g_scan_lock);
+                for (int i = 0; i < g_scanned_count && moff + 220 < 16384; i++) {
+                    ScannedChannel *ch = &g_scanned[i];
+                    if (ch->sub_count > 0) {
+                        for (int k = 0; k < ch->sub_count && moff + 220 < 16384; k++) {
+                            ScannedSub *s = &ch->subs[k];
+                            if (s->major > 0) {
+                                moff += (size_t)snprintf(m3u + moff, 16384 - moff,
+                                    "#EXTINF:-1 tvg-id=\"%d.%d\",%d.%d %s (RF %d)\nhttp://%s/live.ts?rf=%d&program=%d\n",
+                                    s->major, s->minor, s->major, s->minor, s->short_name[0] ? s->short_name : "ATSC",
+                                    ch->rf, host, ch->rf, s->program);
+                            } else {
+                                moff += (size_t)snprintf(m3u + moff, 16384 - moff,
+                                    "#EXTINF:-1 tvg-id=\"p%d\",RF %d P%d\nhttp://%s/live.ts?rf=%d&program=%d\n",
+                                    s->program, ch->rf, s->program, host, ch->rf, s->program);
+                            }
+                        }
+                    } else {
+                        moff += (size_t)snprintf(m3u + moff, 16384 - moff,
+                            "#EXTINF:-1,RF %d\nhttp://%s/live.ts?rf=%d\n", ch->rf, host, ch->rf);
+                    }
+                }
+                pthread_mutex_unlock(&g_scan_lock);
+            } else {
+                pthread_mutex_lock(&g_meta_lock);
+                if (g_sub_count > 0) {
+                    for (int i = 0; i < g_sub_count && moff + 192 < 16384; i++) {
+                        Subchannel *s = &g_subs[i];
+                        if (s->major > 0) {
+                            moff += (size_t)snprintf(m3u + moff, 16384 - moff,
+                                "#EXTINF:-1 tvg-id=\"%d.%d\",%d.%d %s\nhttp://%s/live.ts?program=%d\n",
+                                s->major, s->minor, s->major, s->minor, s->short_name[0] ? s->short_name : "ATSC", host, s->program);
+                        } else {
+                            moff += (size_t)snprintf(m3u + moff, 16384 - moff,
+                                "#EXTINF:-1 tvg-id=\"p%d\",Program %d\nhttp://%s/live.ts?program=%d\n",
+                                s->program, s->program, host, s->program);
+                        }
+                    }
+                } else {
+                    snprintf(m3u + moff, 16384 - moff,
+                        "#EXTINF:-1,DualHD Live (%s)\nhttp://%s/live.ts\n",
+                        g_label[0] ? g_label : "ATSC", host);
+                }
+                pthread_mutex_unlock(&g_meta_lock);
+            }
+            send_http(fd, "200 OK", "audio/x-mpegurl", m3u, strlen(m3u));
+            free(m3u);
         }
-        pthread_mutex_unlock(&g_meta_lock);
-        send_http(fd, "200 OK", "audio/x-mpegurl", m3u, strlen(m3u));
     } else if (strcmp(path, "/live.ts") == 0) {
-        char prog_str[16] = "";
+        char rf_str[16] = "", prog_str[16] = "";
+        get_query_param(query, "rf", rf_str, sizeof(rf_str));
         get_query_param(query, "program", prog_str, sizeof(prog_str));
+        int req_rf = rf_str[0] ? atoi(rf_str) : 0;
         int target_prog = prog_str[0] ? atoi(prog_str) : 0;
-        handle_live_ts(fd, target_prog);
+        handle_live_ts(fd, req_rf, target_prog);
     } else if (strcmp(path, "/upload-fw") == 0 && strcmp(method, "POST") == 0) {
         size_t clen = 0;
         char *cp = strcasestr(req, "\r\nContent-Length:");
@@ -1410,6 +2145,7 @@ int main(int argc, char **argv) {
     }
 
     load_fw_file();
+    load_scanned_channels();
     pthread_mutex_lock(&g_usb_lock);
     open_usb_locked();
     pthread_mutex_unlock(&g_usb_lock);

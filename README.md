@@ -50,9 +50,13 @@ opkg remove nodogsplash 2>/dev/null || true
 ## API Endpoints
 - `GET /status` — JSON status (USB, FW, lock, RF, SNR, RSSI, PID `0x0911` count, bitrate)
 - `GET /tune?rf=29&label=WKOP` — tune ATSC 1.0 RF 2–36
+- `GET /scan?start=2&end=36` — background RF channel scan (use `start=14&end=36` for fast UHF scan)
+- `GET /scan/stop` — cancel running scan
+- `GET /channels` — saved offline scanned channels JSON (`/etc/dualhd/channels.tsv`)
 - `GET /stop` — stop streaming
-- `GET /live.ts` — raw 188-byte aligned MPEG-TS stream
-- `GET /playlist.m3u` — M3U playlist
+- `GET /live.ts?rf=29&program=3` — raw 188-byte aligned MPEG-TS stream (auto-tunes `rf` if provided)
+- `GET /playlist.m3u` — current channel M3U playlist with `url-tvg` offline EPG link (`?all=1` exports all saved channels)
+- `GET /epg.xml` — 100% offline XMLTV program guide decoded from broadcast ATSC PSIP (`STT`, `MGT`, `EIT`, `ETT`)
 - `POST /upload-fw` — raw binary firmware upload saved to `/etc/dualhd/dvb-tuner-si2157-a30-01.fw`
 
 ---
