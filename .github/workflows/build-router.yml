@@ -1,0 +1,69 @@
+name: Build GL-SFT1200 Router Server (mipsel-musl soft-float)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool pkg-config wget tar gzip
+
+      - name: Download mipsel-linux-muslsf (soft-float) cross toolchain
+        run: |
+          wget -q https://musl.cc/mipsel-linux-muslsf-cross.tgz
+          tar -xzf mipsel-linux-muslsf-cross.tgz -C /tmp
+          echo "/tmp/mipsel-linux-muslsf-cross/bin" >> "$GITHUB_PATH"
+
+      - name: Build static libusb-1.0 for mipsel-linux-muslsf
+        run: |
+          wget -q https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2
+          tar -xjf libusb-1.0.27.tar.bz2
+          cd libusb-1.0.27
+          ./configure \
+            --host=mipsel-linux-muslsf \
+            --prefix=/tmp/mips-deps \
+            --enable-static --disable-shared --disable-udev \
+            CFLAGS="-Os -mips32r2 -msoft-float"
+          make -j$(nproc)
+          make install
+
+      - name: Compile static dualhd-server binary
+        run: |
+          mipsel-linux-muslsf-gcc \
+            -Os -Wall -Wextra -mips32r2 -msoft-float -static \
+            -I/tmp/mips-deps/include \
+            src/dualhd_server.c \
+            /tmp/mips-deps/lib/libusb-1.0.a \
+            -lpthread -lm -lrt \
+            -o dualhd-server
+          mipsel-linux-muslsf-strip dualhd-server
+          file dualhd-server
+          ls -lh dualhd-server
+
+      - name: Package dualhd-sft1200.tar.gz
+        run: |
+          mkdir -p pkg
+          cp dualhd-server pkg/
+          cp scripts/dualhd-server.init pkg/
+          cp scripts/rtltcp-server.init pkg/
+          cp scripts/install.sh pkg/
+          tar -czf dualhd-sft1200.tar.gz -C pkg .
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0.${{ github.run_number }}
+          name: DualHD SFT1200 Server v1.0.0 Build #${{ github.run_number }}
+          files: |
+            dualhd-server
+            dualhd-sft1200.tar.gz
