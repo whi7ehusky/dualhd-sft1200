@@ -1,0 +1,87 @@
+name: Build GL-SFT1200 Router Server (mipsel-musl soft-float)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool pkg-config curl xz-utils tar gzip bzip2
+
+      - name: Download mipsel musl soft-float cross toolchain
+        run: |
+          mkdir -p /tmp/tc
+          if curl -fSL --connect-timeout 15 --max-time 180 --retry 3 \
+            -o /tmp/tc.tar.xz \
+            https://github.com/cross-tools/musl-cross/releases/latest/download/mipsel-unknown-linux-muslsf.tar.xz; then
+            tar -xJf /tmp/tc.tar.xz -C /tmp/tc
+          else
+            echo "GitHub mirror failed, trying musl.cc fallback..."
+            curl -fSL --connect-timeout 15 --max-time 180 --retry 3 \
+              -o /tmp/tc.tgz \
+              https://musl.cc/mipsel-linux-muslsf-cross.tgz
+            tar -xzf /tmp/tc.tgz -C /tmp/tc
+          fi
+          GCC_PATH=$(find /tmp/tc -type f -name "mipsel-*-linux-muslsf-gcc" | head -n 1)
+          test -n "$GCC_PATH"
+          TC_BIN=$(dirname "$GCC_PATH")
+          TRIPLE=$(basename "$GCC_PATH" | sed 's/-gcc$//')
+          echo "Using toolchain: $TRIPLE ($TC_BIN)"
+          echo "$TC_BIN" >> "$GITHUB_PATH"
+          echo "TC_TRIPLE=$TRIPLE" >> "$GITHUB_ENV"
+
+      - name: Build static libusb-1.0 for mipsel soft-float
+        run: |
+          curl -fSL --connect-timeout 15 --max-time 120 --retry 3 \
+            -o libusb-1.0.27.tar.bz2 \
+            https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2
+          tar -xjf libusb-1.0.27.tar.bz2
+          cd libusb-1.0.27
+          ./configure \
+            --host="${TC_TRIPLE}" \
+            --prefix=/tmp/mips-deps \
+            --enable-static --disable-shared --disable-udev \
+            CFLAGS="-Os -mips32r2 -msoft-float"
+          make -j$(nproc)
+          make install
+
+      - name: Compile static dualhd-server binary
+        run: |
+          "${TC_TRIPLE}-gcc" \
+            -Os -Wall -Wextra -mips32r2 -msoft-float -static \
+            -I/tmp/mips-deps/include \
+            src/dualhd_server.c \
+            /tmp/mips-deps/lib/libusb-1.0.a \
+            -lpthread -lm -lrt \
+            -o dualhd-server
+          "${TC_TRIPLE}-strip" dualhd-server
+          file dualhd-server
+          ls -lh dualhd-server
+
+      - name: Package dualhd-sft1200.tar.gz
+        run: |
+          mkdir -p pkg
+          cp dualhd-server pkg/
+          cp scripts/dualhd-server.init pkg/
+          cp scripts/rtltcp-server.init pkg/
+          cp scripts/install.sh pkg/
+          tar -czf dualhd-sft1200.tar.gz -C pkg .
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0.${{ github.run_number }}
+          name: DualHD SFT1200 Server v1.0.0 Build #${{ github.run_number }}
+          files: |
+            dualhd-server
+            dualhd-sft1200.tar.gz
