@@ -16,21 +16,39 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool pkg-config wget tar gzip
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool pkg-config curl xz-utils tar gzip bzip2
 
-      - name: Download mipsel-linux-muslsf (soft-float) cross toolchain
+      - name: Download mipsel musl soft-float cross toolchain
         run: |
-          wget -q https://musl.cc/mipsel-linux-muslsf-cross.tgz
-          tar -xzf mipsel-linux-muslsf-cross.tgz -C /tmp
-          echo "/tmp/mipsel-linux-muslsf-cross/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/tc
+          if curl -fSL --connect-timeout 15 --max-time 180 --retry 3 \
+            -o /tmp/tc.tar.xz \
+            https://github.com/cross-tools/musl-cross/releases/latest/download/mipsel-unknown-linux-muslsf.tar.xz; then
+            tar -xJf /tmp/tc.tar.xz -C /tmp/tc
+          else
+            echo "GitHub mirror failed, trying musl.cc fallback..."
+            curl -fSL --connect-timeout 15 --max-time 180 --retry 3 \
+              -o /tmp/tc.tgz \
+              https://musl.cc/mipsel-linux-muslsf-cross.tgz
+            tar -xzf /tmp/tc.tgz -C /tmp/tc
+          fi
+          GCC_PATH=$(find /tmp/tc -type f -name "mipsel-*-linux-muslsf-gcc" | head -n 1)
+          test -n "$GCC_PATH"
+          TC_BIN=$(dirname "$GCC_PATH")
+          TRIPLE=$(basename "$GCC_PATH" | sed 's/-gcc$//')
+          echo "Using toolchain: $TRIPLE ($TC_BIN)"
+          echo "$TC_BIN" >> "$GITHUB_PATH"
+          echo "TC_TRIPLE=$TRIPLE" >> "$GITHUB_ENV"
 
-      - name: Build static libusb-1.0 for mipsel-linux-muslsf
+      - name: Build static libusb-1.0 for mipsel soft-float
         run: |
-          wget -q https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2
+          curl -fSL --connect-timeout 15 --max-time 120 --retry 3 \
+            -o libusb-1.0.27.tar.bz2 \
+            https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2
           tar -xjf libusb-1.0.27.tar.bz2
           cd libusb-1.0.27
           ./configure \
-            --host=mipsel-linux-muslsf \
+            --host="${TC_TRIPLE}" \
             --prefix=/tmp/mips-deps \
             --enable-static --disable-shared --disable-udev \
             CFLAGS="-Os -mips32r2 -msoft-float"
@@ -39,14 +57,14 @@ jobs:
 
       - name: Compile static dualhd-server binary
         run: |
-          mipsel-linux-muslsf-gcc \
+          "${TC_TRIPLE}-gcc" \
             -Os -Wall -Wextra -mips32r2 -msoft-float -static \
             -I/tmp/mips-deps/include \
             src/dualhd_server.c \
             /tmp/mips-deps/lib/libusb-1.0.a \
             -lpthread -lm -lrt \
             -o dualhd-server
-          mipsel-linux-muslsf-strip dualhd-server
+          "${TC_TRIPLE}-strip" dualhd-server
           file dualhd-server
           ls -lh dualhd-server
 
