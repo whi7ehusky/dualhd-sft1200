@@ -176,6 +176,10 @@ static uint8_t g_ring[RING_SIZE];
 static uint64_t g_ring_write = 0;
 static int g_client_count = 0;
 
+static volatile uint64_t g_ring_skips = 0;
+static volatile uint32_t g_meta_ver = 1;
+static uint8_t g_psi_mask[8192];
+
 /* TS 188-byte alignment carry buffer */
 static uint8_t g_align_buf[USB_READ_SIZE + 512];
 static size_t g_align_len = 0;
@@ -199,12 +203,17 @@ static void reset_meta_locked(void) {
     g_epg_huff_skip = 0;
     g_stt_utc = 0;
     g_stt_mono_ms = 0;
+    memset(g_psi_mask, 0, sizeof(g_psi_mask));
+    g_psi_mask[0x0000] = 1;
+    g_psi_mask[0x1FFB] = 1;
+    g_psi_mask[0x0911] = 1;
     g_pid0911_pkts = 0;
     g_pid0911_last_ms = 0;
     g_warn_hb_count = 0;
     g_warn_hb_last_ms = 0;
     g_warn_cmac_count = 0;
     g_warn_recent[0] = 0;
+    g_meta_ver++;
 }
 
 static Subchannel *find_or_add_sub_locked(int program) {
@@ -244,7 +253,11 @@ static void parse_pat_locked(const uint8_t *sec, int len) {
         int pid = ((sec[i + 2] & 0x1F) << 8) | sec[i + 3];
         if (prog == 0 || pid <= 0 || pid >= 0x1FFF) continue;
         Subchannel *s = find_or_add_sub_locked(prog);
-        if (s) s->pmt_pid = pid;
+        if (s) {
+            s->pmt_pid = pid;
+            g_psi_mask[pid] = 1;
+            g_meta_ver++;
+        }
     }
 }
 
@@ -283,6 +296,7 @@ static void parse_pmt_locked(const uint8_t *sec, int len) {
         }
         i += 5 + es_len;
     }
+    g_meta_ver++;
 }
 
 static void parse_tvct_locked(const uint8_t *sec, int len) {
@@ -346,6 +360,7 @@ static void add_epg_pid_locked(uint16_t pid) {
     if (pid == 0 || pid == 0x1FFB || pid >= 0x1FFF) return;
     if (is_epg_pid_locked(pid) || g_epg_pid_count >= MAX_EPG_PIDS) return;
     g_epg_pids[g_epg_pid_count++] = pid;
+    g_psi_mask[pid] = 1;
 }
 
 static void decode_mss(const uint8_t *mss, int mss_len, char *out, size_t out_sz, int *huff_skip) {
@@ -1088,21 +1103,25 @@ static void push_ts_bytes(const uint8_t *data, size_t len) {
             break;
         }
         size_t end = start;
-        pthread_mutex_lock(&g_meta_lock);
+        int want_tbl = (parse_psi || parse_epg);
         while (end + 188 <= total) {
             if (g_align_buf[end] != 0x47) break;
             const uint8_t *pkt = g_align_buf + end;
             uint16_t pid = (uint16_t)(((pkt[1] & 0x1F) << 8) | pkt[2]);
-            if (pid == 0x0911) {
-                inspect_warn_packet_locked(pkt, tnow);
-            } else if (parse_psi && (pid == 0x0000 || pid == 0x1FFB || is_pmt_pid_locked(pid))) {
-                feed_psi_packet_locked(pkt, pid, tnow);
-            } else if (parse_epg && (pid == 0x1FFB || is_epg_pid_locked(pid))) {
-                feed_psi_packet_locked(pkt, pid, tnow);
+            if (pid == 0x0911 || (want_tbl && g_psi_mask[pid])) {
+                if (pthread_mutex_trylock(&g_meta_lock) == 0) {
+                    if (pid == 0x0911) {
+                        inspect_warn_packet_locked(pkt, tnow);
+                    } else if (parse_psi && (pid == 0x0000 || pid == 0x1FFB || is_pmt_pid_locked(pid))) {
+                        feed_psi_packet_locked(pkt, pid, tnow);
+                    } else if (parse_epg && (pid == 0x1FFB || is_epg_pid_locked(pid))) {
+                        feed_psi_packet_locked(pkt, pid, tnow);
+                    }
+                    pthread_mutex_unlock(&g_meta_lock);
+                }
             }
             end += 188;
         }
-        pthread_mutex_unlock(&g_meta_lock);
 
         size_t aligned_len = end - start;
         if (aligned_len > 0) {
@@ -1551,14 +1570,47 @@ static void build_status_json(char *buf, size_t sz) {
     int usb_ok = g_usb_connected || (g_dev != NULL);
     pthread_mutex_unlock(&g_usb_lock);
 
+    Subchannel subs_snap[MAX_SUBCHANNELS];
+    EpgEvent now_snap[MAX_SUBCHANNELS];
+    EpgEvent next_snap[MAX_SUBCHANNELS];
+    uint8_t has_now[MAX_SUBCHANNELS];
+    uint8_t has_next[MAX_SUBCHANNELS];
+    memset(has_now, 0, sizeof(has_now));
+    memset(has_next, 0, sizeof(has_next));
+
     uint64_t tnow = now_ms();
+    uint64_t utc_now = 0;
+    int sub_n = 0, epg_n = 0, huff_n = 0;
+    uint64_t p911 = 0, wlast = 0, whbc = 0, whbl = 0, wcmac = 0;
+    char wrecent[192] = "";
+
+    /* Snapshot briefly under g_meta_lock, format JSON completely lock-free */
     pthread_mutex_lock(&g_meta_lock);
-    uint64_t utc_now = current_utc_sec_locked(tnow);
+    utc_now = current_utc_sec_locked(tnow);
+    sub_n = g_sub_count;
+    if (sub_n > MAX_SUBCHANNELS) sub_n = MAX_SUBCHANNELS;
+    epg_n = g_epg_count;
+    huff_n = g_epg_huff_skip;
+    p911 = g_pid0911_pkts;
+    wlast = g_pid0911_last_ms;
+    whbc = g_warn_hb_count;
+    whbl = g_warn_hb_last_ms;
+    wcmac = g_warn_cmac_count;
+    memcpy(wrecent, g_warn_recent, sizeof(wrecent));
+    for (int i = 0; i < sub_n; i++) {
+        subs_snap[i] = g_subs[i];
+        const EpgEvent *ev_now = NULL, *ev_next = NULL;
+        find_now_next_locked(subs_snap[i].source_id, utc_now, &ev_now, &ev_next);
+        if (ev_now) { now_snap[i] = *ev_now; has_now[i] = 1; }
+        if (ev_next) { next_snap[i] = *ev_next; has_next[i] = 1; }
+    }
+    pthread_mutex_unlock(&g_meta_lock);
+
     size_t off = (size_t)snprintf(buf, sz,
         "{\"usb_connected\":%s,\"fw_loaded\":%s,\"fw_size\":%zu,\"fw_version\":\"%s\","
         "\"streaming\":%s,\"capturing\":%s,\"locked\":%s,\"rf\":%d,\"freq_hz\":%llu,"
         "\"rssi_dbm\":%d,\"snr_db\":%.1f,\"bps\":%llu,\"clients\":%d,\"label\":\"%s\","
-        "\"urb_err\":%llu,\"urb_ovf\":%llu,\"utc_now\":%llu,\"epg_events\":%d,\"epg_huff_skip\":%d,"
+        "\"urb_err\":%llu,\"urb_ovf\":%llu,\"ring_skips\":%llu,\"utc_now\":%llu,\"epg_events\":%d,\"epg_huff_skip\":%d,"
         "\"scan_running\":%s,\"scan_rf\":%d,\"scan_done\":%d,\"scan_total\":%d,\"saved_channels\":%d,"
         "\"pid0911_pkts\":%llu,\"warn_last_seen_ms\":%llu,"
         "\"warn_hb_count\":%llu,\"warn_hb_last_ms\":%llu,"
@@ -1579,24 +1631,23 @@ static void build_status_json(char *buf, size_t sz) {
         g_label,
         (unsigned long long)g_urb_errors,
         (unsigned long long)g_urb_overflows,
+        (unsigned long long)g_ring_skips,
         (unsigned long long)utc_now,
-        g_epg_count,
-        g_epg_huff_skip,
+        epg_n,
+        huff_n,
         g_scan_running ? "true" : "false",
         g_scan_rf,
         g_scan_done,
         g_scan_total,
         g_scanned_count,
-        (unsigned long long)g_pid0911_pkts,
-        (unsigned long long)g_pid0911_last_ms,
-        (unsigned long long)g_warn_hb_count,
-        (unsigned long long)g_warn_hb_last_ms,
-        (unsigned long long)g_warn_cmac_count,
-        g_warn_recent);
-    for (int i = 0; i < g_sub_count && off + 512 < sz; i++) {
-        Subchannel *s = &g_subs[i];
-        const EpgEvent *ev_now = NULL, *ev_next = NULL;
-        find_now_next_locked(s->source_id, utc_now, &ev_now, &ev_next);
+        (unsigned long long)p911,
+        (unsigned long long)wlast,
+        (unsigned long long)whbc,
+        (unsigned long long)whbl,
+        (unsigned long long)wcmac,
+        wrecent);
+    for (int i = 0; i < sub_n && off + 512 < sz; i++) {
+        Subchannel *s = &subs_snap[i];
         off += (size_t)snprintf(buf + off, sz - off,
             "%s{\"program\":%d,\"major\":%d,\"minor\":%d,\"source_id\":%d,\"name\":\"%s\","
             "\"pmt_pid\":%d,\"pcr_pid\":%d,\"video\":\"%s\",\"audio\":\"%s\",\"pids\":[",
@@ -1607,21 +1658,20 @@ static void build_status_json(char *buf, size_t sz) {
             off += (size_t)snprintf(buf + off, sz - off, "%s%d", k > 0 ? "," : "", s->elem_pids[k]);
         }
         off += (size_t)snprintf(buf + off, sz - off, "]");
-        if (ev_now && off + 360 < sz) {
+        if (has_now[i] && off + 360 < sz) {
             off += (size_t)snprintf(buf + off, sz - off,
                 ",\"now\":{\"title\":\"%s\",\"desc\":\"%s\",\"start\":%llu,\"end\":%llu}",
-                ev_now->title, ev_now->desc,
-                (unsigned long long)ev_now->start_utc, (unsigned long long)ev_now->end_utc);
+                now_snap[i].title, now_snap[i].desc,
+                (unsigned long long)now_snap[i].start_utc, (unsigned long long)now_snap[i].end_utc);
         }
-        if (ev_next && off + 360 < sz) {
+        if (has_next[i] && off + 360 < sz) {
             off += (size_t)snprintf(buf + off, sz - off,
                 ",\"next\":{\"title\":\"%s\",\"desc\":\"%s\",\"start\":%llu,\"end\":%llu}",
-                ev_next->title, ev_next->desc,
-                (unsigned long long)ev_next->start_utc, (unsigned long long)ev_next->end_utc);
+                next_snap[i].title, next_snap[i].desc,
+                (unsigned long long)next_snap[i].start_utc, (unsigned long long)next_snap[i].end_utc);
         }
         off += (size_t)snprintf(buf + off, sz - off, "}");
     }
-    pthread_mutex_unlock(&g_meta_lock);
     if (off + 4 < sz) snprintf(buf + off, sz - off, "]}\n");
 }
 
@@ -1776,11 +1826,13 @@ static const char *WEB_UI_HTML =
 "a.href='/live.ts?rf='+ch.rf;a.textContent='Play RF '+ch.rf;g.appendChild(a);}"
 "w.appendChild(g);box.appendChild(w);});"
 "}).catch(()=>{})}"
+"let wasScanning=false;"
 "function poll(){fetch('/status').then(r=>r.json()).then(s=>{"
 "document.getElementById('st').textContent="
 "(s.usb_connected?'USB OK':'No USB')+' · '+(s.fw_loaded?'FW '+s.fw_size+'B':'FW MISSING')+' · '+"
 "(s.scan_running?('SCANNING RF '+s.scan_rf+' ('+s.scan_done+'/'+s.scan_total+')'):"
-"(s.streaming?('RF '+s.rf+' ('+s.label+') · '+(s.locked?'LOCK':'NO LOCK')+' · SNR '+s.snr_db+' dB · '+s.rssi_dbm+' dBm · PID911:'+s.pid0911_pkts+' · EPG:'+s.epg_events+' · '+(s.bps/1e6).toFixed(2)+' Mbps'+((s.urb_ovf||s.urb_err)?(' · OVF:'+s.urb_ovf+' ERR:'+s.urb_err):'')):'Idle'));"
+"(s.streaming?('RF '+s.rf+' ('+s.label+') · '+(s.locked?'LOCK':'NO LOCK')+' · SNR '+s.snr_db+' dB · '+s.rssi_dbm+' dBm · PID911:'+s.pid0911_pkts+' · EPG:'+s.epg_events+' · '+(s.bps/1e6).toFixed(2)+' Mbps'+((s.urb_ovf||s.urb_err||s.ring_skips)?(' · OVF:'+s.urb_ovf+' ERR:'+s.urb_err+' SKP:'+s.ring_skips):'')):'Idle'));"
+"if(s.scan_running||wasScanning){wasScanning=!!s.scan_running;pollCh();}"
 "const box=document.getElementById('subs');box.innerHTML='';"
 "(s.subchannels||[]).forEach(c=>{const d=document.createElement('div');d.className='row';"
 "const a=document.createElement('a');a.className='btn alt';a.href='/live.ts?program='+c.program;"
@@ -1790,11 +1842,14 @@ static const char *WEB_UI_HTML =
 "if(c.next&&c.next.title)parts.push('Next: '+c.next.title);"
 "inf.textContent=parts.join(' · ')||(c.video||c.audio?((c.video||'')+' '+(c.audio||'')).trim():'');d.appendChild(inf);box.appendChild(d);});"
 "}).catch(()=>{})}"
-"poll();pollCh();setInterval(()=>{poll();pollCh();},2500);"
+"poll();pollCh();setInterval(poll,4000);"
 "</script></body></html>";
 
 static void handle_live_ts(int fd, int req_rf, int target_program) {
     if (req_rf >= 2 && req_rf <= 36 && req_rf != g_rf && !g_scan_running) {
+        g_streaming = 0;
+        g_ts_burst_until = 0;
+        for (int w = 0; w < 15 && g_ts_hw_on && g_running; w++) sleep_ms(100);
         pthread_mutex_lock(&g_usb_lock);
         int rc = tune_rf_locked(req_rf, "", 1);
         pthread_mutex_unlock(&g_usb_lock);
@@ -1829,6 +1884,11 @@ static void handle_live_ts(int fd, int req_rf, int target_program) {
 
     uint8_t out[188 * 64];
     uint8_t filt[188 * 64];
+    uint8_t allow_mask[8192];
+    uint32_t cached_ver = 0;
+    int have_filter = 0;
+    memset(allow_mask, 0, sizeof(allow_mask));
+
     while (g_running) {
         pthread_mutex_lock(&g_ring_lock);
         while (g_running && read_pos == g_ring_write) {
@@ -1843,6 +1903,7 @@ static void handle_live_ts(int fd, int req_rf, int target_program) {
         }
         if (g_ring_write - read_pos > RING_SIZE) {
             read_pos = g_ring_write - (RING_SIZE / 2);
+            g_ring_skips++;
         }
         size_t avail = (size_t)(g_ring_write - read_pos);
         if (avail > sizeof(out)) avail = sizeof(out);
@@ -1860,16 +1921,41 @@ static void handle_live_ts(int fd, int req_rf, int target_program) {
         if (target_program <= 0) {
             if (send_all(fd, out, avail) < 0) break;
         } else {
-            size_t flen = 0;
-            pthread_mutex_lock(&g_meta_lock);
-            for (size_t i = 0; i + 188 <= avail; i += 188) {
-                if (packet_matches_program_locked(out + i, target_program)) {
-                    memcpy(filt + flen, out + i, 188);
-                    flen += 188;
+            uint32_t cur_ver = g_meta_ver;
+            if (cur_ver != cached_ver) {
+                memset(allow_mask, 0, sizeof(allow_mask));
+                allow_mask[0x0000] = 1;
+                allow_mask[0x1FFB] = 1;
+                have_filter = 0;
+                pthread_mutex_lock(&g_meta_lock);
+                for (int i = 0; i < g_sub_count; i++) {
+                    if (g_subs[i].program == target_program) {
+                        if (g_subs[i].pmt_pid > 0 && g_subs[i].pmt_pid < 8192) allow_mask[g_subs[i].pmt_pid] = 1;
+                        if (g_subs[i].pcr_pid > 0 && g_subs[i].pcr_pid < 8192) allow_mask[g_subs[i].pcr_pid] = 1;
+                        for (int k = 0; k < g_subs[i].elem_count; k++) {
+                            int ep = g_subs[i].elem_pids[k];
+                            if (ep > 0 && ep < 8192) allow_mask[ep] = 1;
+                        }
+                        have_filter = 1;
+                        break;
+                    }
                 }
+                pthread_mutex_unlock(&g_meta_lock);
+                cached_ver = cur_ver;
             }
-            pthread_mutex_unlock(&g_meta_lock);
-            if (flen > 0 && send_all(fd, filt, flen) < 0) break;
+            if (!have_filter) {
+                if (send_all(fd, out, avail) < 0) break;
+            } else {
+                size_t flen = 0;
+                for (size_t i = 0; i + 188 <= avail; i += 188) {
+                    uint16_t pid = (uint16_t)(((out[i + 1] & 0x1F) << 8) | out[i + 2]);
+                    if (allow_mask[pid]) {
+                        memcpy(filt + flen, out + i, 188);
+                        flen += 188;
+                    }
+                }
+                if (flen > 0 && send_all(fd, filt, flen) < 0) break;
+            }
         }
     }
 
